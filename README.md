@@ -29,6 +29,10 @@ Copy from the artifact into your GTA folder:
     /autoskin        toggle auto-load on join
 
 ## Notes
-- Raise `MAX_SLOTS` in `src/customskins_core.cpp` for more skins; IDs must be unused.
+- **Unlimited skins**: put as many DFF/TXD pairs as you like in `custom_models`. The DLL keeps a
+  pool of 8 free model ids (312-319) and recycles them: when the pool is full, the
+  least-recently-used skin (never the one you are wearing) is unloaded and its id reused.
+  Switching back to an unloaded skin just reloads it. Don't raise `MAX_SLOTS` past 8:
+  ids 320+ are vanilla weapon models.
 - DLL error codes: -2 no slots, -3/-4 txd, -5 AddPedModel, -6/-7 dff, -8 exception caught.
 - Untested on other game versions; addresses are 1.0 US only.

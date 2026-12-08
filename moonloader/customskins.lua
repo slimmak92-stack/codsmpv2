@@ -17,7 +17,7 @@ local cfg = inicfg.load({ settings = { savedSkin = "", autoApply = true } }, INI
 inicfg.save(cfg, INI_FILE)
 
 ffi.cdef[[
-int CS_AddSkin(const char* dff, const char* txd, const char* name, int baseModel);
+int CS_AddSkin(const char* dff, const char* txd, const char* name, int baseModel, int protectId);
 int CS_SlotsLeft();
 ]]
 local okLoad, core = pcall(ffi.load, DLL_PATH)
@@ -69,13 +69,9 @@ local function scan(dir)
 end
 
 local function rescan()
-    local old = skins
     skins = {}
     if not lfs.attributes(FOLDER) then lfs.mkdir(FOLDER) end
     scan(FOLDER)
-    for k, s in pairs(skins) do
-        if old[k] and old[k].dff == s.dff then s.id = old[k].id end
-    end
 end
 
 local function sortedNames()
@@ -102,19 +98,18 @@ local function findSkin(name)
 end
 
 -- loading -------------------------------------------------------
+local CUSTOM_MIN = 312 -- ids >= this are ours (see BASE_ID in the DLL)
+
+-- Ids are recycled by the DLL (LRU), so never cache one: ask every time. The DLL
+-- returns the cached id instantly if the skin is still loaded, otherwise it loads
+-- it into a free / least-recently-used slot. `active` (worn skin) is protected.
 local function loadSkin(s)
-    if s.id then return s.id end
     if not core then return nil, "customskins_core.dll not loaded" end
-    log("loadSkin: calling CS_AddSkin for " .. s.name)
-    local ok, id = pcall(core.CS_AddSkin, s.dff, s.txd, s.name, 0)
+    local ok, id = pcall(core.CS_AddSkin, s.dff, s.txd, s.name, 0, active or -1)
     if not ok then return nil, tostring(id) end
     if id < 0 then return nil, ERR[id] or ("error " .. id) end
-    log("loadSkin: got id " .. id)
-    s.id = id
     return id
 end
-
-local CUSTOM_MIN = 312 -- ids >= this are ours (see BASE_ID in the DLL)
 
 -- Only gives control back. No teleport, no clearing tasks -> no visible hitch.
 local function unfreezePlayer()

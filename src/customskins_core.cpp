@@ -13,11 +13,13 @@
 #include <cstdio>
 #include <cstdarg>
 #include <cstring>
-#include <string>
-#include <map>
 
+// Unlimited skins: the engine only has a few FREE model ids (312-319; 320+ are
+// weapon models), so instead of one id per skin we keep a POOL of MAX_SLOTS ids
+// and recycle them. When the pool is full the least-recently-used skin (never the
+// one currently worn) is unloaded and its id is reused for the new skin.
 static const int BASE_ID   = 312;   // first free model id
-static const int MAX_SLOTS = 8;     // raise carefully (ids must be unused)
+static const int MAX_SLOTS = 8;     // pool size; ids BASE_ID..BASE_ID+MAX_SLOTS-1 must be unused
 
 // ---- engine function types ------------------------------------------------
 typedef void* (__cdecl*  AddPedModel_t)(int);
@@ -25,6 +27,7 @@ typedef int   (__cdecl*  FindTxdSlot_t)(const char*);
 typedef int   (__cdecl*  AddTxdSlot_t)(const char*);
 typedef bool  (__cdecl*  LoadTxd_t)(int, const char*);
 typedef void  (__cdecl*  TxdAddRef_t)(int);
+typedef void  (__cdecl*  TxdRemoveTxd_t)(int);
 typedef void  (__cdecl*  TxdSetCurrent_t)(int);
 typedef void* (__cdecl*  RwStreamOpen_t)(int, int, const char*);
 typedef bool  (__cdecl*  RwStreamFind_t)(void*, unsigned, unsigned*, unsigned*);
@@ -38,6 +41,7 @@ static FindTxdSlot_t   FindTxdSlot   = (FindTxdSlot_t)  0x731850;
 static AddTxdSlot_t    AddTxdSlot    = (AddTxdSlot_t)   0x731C80;
 static LoadTxd_t       LoadTxd       = (LoadTxd_t)      0x7320B0;
 static TxdAddRef_t     TxdAddRef     = (TxdAddRef_t)    0x731A00;
+static TxdRemoveTxd_t  TxdRemoveTxd  = (TxdRemoveTxd_t)0x731E90; // CTxdStore::RemoveTxd
 static TxdSetCurrent_t TxdSetCurrent = (TxdSetCurrent_t)0x7319C0;
 static RwStreamOpen_t  RwStreamOpen  = (RwStreamOpen_t) 0x7ECEF0;
 static RwStreamFind_t  RwStreamFind  = (RwStreamFind_t) 0x7ED2D0;
@@ -76,37 +80,87 @@ static void L(const char* fmt, ...)
     fflush(f); fclose(f);
 }
 
-static int g_nextSlot = 0;
-static std::map<std::string, int> g_loaded; // lowercase name -> model id
+struct Slot {
+    bool               used;          // currently holds a skin
+    bool               modelCreated;  // AddPedModel already done for this id
+    int                txdLoaded;     // txd currently loaded in txdSlot
+    int                txdSlot;       // -1 until allocated
+    char               key[64];       // lowercase skin name
+    unsigned long long stamp;         // last-use counter (LRU)
+};
+static Slot g_slots[MAX_SLOTS];
+static unsigned long long g_tick = 0;
+static bool g_init = false;
+
+static void InitSlots()
+{
+    if (g_init) return;
+    g_init = true;
+    for (int i = 0; i < MAX_SLOTS; ++i) {
+        g_slots[i].used = false;
+        g_slots[i].modelCreated = false;
+        g_slots[i].txdLoaded = 0;
+        g_slots[i].txdSlot = -1;
+        g_slots[i].key[0] = 0;
+        g_slots[i].stamp = 0;
+    }
+}
 
 // Kept free of C++ objects so __try is allowed.
-static int LoadIntoNewModel(int id, const char* dff, const char* txd,
-                            const char* slotName, int basePlayerModel)
+// Fills model id `id` with the given dff/txd. If *modelCreated is set, the model
+// info already exists and its old clump is released first (slot recycling).
+static int LoadIntoModel(int id, const char* dff, const char* txd,
+                         const char* slotName, int basePlayerModel,
+                         int* modelCreated, int* txdLoaded, int* txdSlotIO)
 {
     __try {
-        L("[%d] FindTxdSlot(%s)", id, slotName);
-        int slot = FindTxdSlot(slotName);
-        if (slot == -1) slot = AddTxdSlot(slotName);
-        if (slot < 0) return CS_ERR_TXD_SLOT;
+        int slot = *txdSlotIO;
+        if (slot < 0) {
+            L("[%d] FindTxdSlot(%s)", id, slotName);
+            slot = FindTxdSlot(slotName);
+            if (slot == -1) slot = AddTxdSlot(slotName);
+            if (slot < 0) return CS_ERR_TXD_SLOT;
+            *txdSlotIO = slot;
+        }
+
+        uint8_t* info = nullptr;
+        if (*modelCreated) {
+            // recycling: drop the previous skin's clump (CClumpModelInfo::DeleteRwObject,
+            // vtable slot 8) BEFORE destroying its txd. Safe if there is no clump.
+            info = (uint8_t*)MODEL_INFO_PTRS[id];
+            if (!info) return CS_ERR_ADDMODEL;
+            L("[%d] recycle: DeleteRwObject", id);
+            void** vtbl = *(void***)info;
+            ((void(__fastcall*)(void*, void*))vtbl[8])(info, nullptr);
+        }
+        if (*txdLoaded) {
+            L("[%d] recycle: RemoveTxd slot=%d", id, slot);
+            TxdRemoveTxd(slot);
+            *txdLoaded = 0;
+        }
+
         L("[%d] LoadTxd slot=%d %s", id, slot, txd);
         if (!LoadTxd(slot, txd)) return CS_ERR_TXD_LOAD;
+        *txdLoaded = 1;
         TxdAddRef(slot);
 
-        L("[%d] AddPedModel", id);
-        uint8_t* info = (uint8_t*)AddPedModel(id);
-        if (!info) return CS_ERR_ADDMODEL;
+        if (!*modelCreated) {
+            L("[%d] AddPedModel", id);
+            info = (uint8_t*)AddPedModel(id);
+            if (!info) return CS_ERR_ADDMODEL;
 
-        // copy ped-specific fields (ped type, stat, anim group, colmodel...)
-        L("[%d] info=%p, base model=%d", id, info, basePlayerModel);
-        uint8_t* base = (uint8_t*)MODEL_INFO_PTRS[basePlayerModel];
-        if (!base) { L("[%d] base model info is null", id); return CS_ERR_ADDMODEL; }
-        // CBaseModelInfo::m_pColModel (+0x14) must not be null: the renderer
-        // reads the bounding box from it every frame (crash at 0x5334FE).
-        // Shared pointer from the base ped; we never delete our model so no double free.
-        memcpy(info + 0x14, base + 0x14, 4);
-        // CPedModelInfo: hit col model (+0x24), anim group, ped type, stat type, ...
-        memcpy(info + 0x24, base + 0x24, 0x20);
-        L("[%d] colmodel=%p hitcol=%p", id, *(void**)(info + 0x14), *(void**)(info + 0x24));
+            // copy ped-specific fields (ped type, stat, anim group, colmodel...)
+            L("[%d] info=%p, base model=%d", id, info, basePlayerModel);
+            uint8_t* base = (uint8_t*)MODEL_INFO_PTRS[basePlayerModel];
+            if (!base) { L("[%d] base model info is null", id); return CS_ERR_ADDMODEL; }
+            // CBaseModelInfo::m_pColModel (+0x14) must not be null: the renderer
+            // reads the bounding box from it every frame (crash at 0x5334FE).
+            // Shared pointer from the base ped; we never delete our model so no double free.
+            memcpy(info + 0x14, base + 0x14, 4);
+            // CPedModelInfo: hit col model (+0x24), anim group, ped type, stat type, ...
+            memcpy(info + 0x24, base + 0x24, 0x20);
+            *modelCreated = 1;
+        }
 
         L("[%d] set txd index", id);
         *(int16_t*)(info + 0x0A) = (int16_t)slot; // txd index
@@ -126,7 +180,6 @@ static int LoadIntoNewModel(int id, const char* dff, const char* txd,
         PedSetClump(info, nullptr, clump);
 
         // mark as already loaded so the streamer never tries to read it from an IMG
-        L("[%d] mark streaming info loaded", id);
         *(uint8_t*)(STREAM_INFO + (uintptr_t)id * 0x14 + 0x10) = 1;
         L("[%d] done OK", id);
         return CS_OK;
@@ -141,34 +194,69 @@ static int LoadIntoNewModel(int id, const char* dff, const char* txd,
 extern "C" {
 
 // Returns model id (>= BASE_ID) on success, or a negative CS_ERR_* code.
-// Calling it again with the same name returns the cached id (no reload).
-// Call from the game thread (i.e. from MoonLoader, which already is).
+// Same name again -> cached id, no reload (while it stays in the pool).
+// protectModelId: model id that must NOT be recycled (the skin being worn);
+// pass -1 / 0 for none. Call from the game thread (MoonLoader already is).
 __declspec(dllexport) int CS_AddSkin(const char* dff, const char* txd,
-                                     const char* name, int basePlayerModel)
+                                     const char* name, int basePlayerModel,
+                                     int protectModelId)
 {
     if (!dff || !txd || !name || !*name) return CS_ERR_ARGS;
+    InitSlots();
 
-    std::string key(name);
-    for (auto& c : key) c = (char)tolower((unsigned char)c);
+    char key[64];
+    size_t n = strlen(name);
+    if (n > sizeof(key) - 1) n = sizeof(key) - 1;
+    for (size_t i = 0; i < n; ++i) key[i] = (char)tolower((unsigned char)name[i]);
+    key[n] = 0;
 
-    auto it = g_loaded.find(key);
-    if (it != g_loaded.end()) return it->second;
+    // already in the pool?
+    for (int i = 0; i < MAX_SLOTS; ++i) {
+        if (g_slots[i].used && strcmp(g_slots[i].key, key) == 0) {
+            g_slots[i].stamp = ++g_tick;
+            return BASE_ID + i;
+        }
+    }
 
-    if (g_nextSlot >= MAX_SLOTS) return CS_ERR_NO_SLOTS;
+    // pick a slot: free one first, otherwise the least recently used unprotected one
+    int pick = -1;
+    for (int i = 0; i < MAX_SLOTS; ++i)
+        if (!g_slots[i].used) { pick = i; break; }
+    if (pick < 0) {
+        for (int i = 0; i < MAX_SLOTS; ++i) {
+            if (BASE_ID + i == protectModelId) continue;
+            if (pick < 0 || g_slots[i].stamp < g_slots[pick].stamp) pick = i;
+        }
+    }
+    if (pick < 0) return CS_ERR_NO_SLOTS;
 
-    std::string slotName = "cs_" + key;     // never collides with vanilla txds
-    if (slotName.size() > 19) slotName.resize(19);
+    Slot& sl = g_slots[pick];
+    int id = BASE_ID + pick;
+    if (sl.used) L("[%d] evicting '%s' for '%s'", id, sl.key, key);
+    sl.used = false;                       // stays unused if loading fails
 
-    int id = BASE_ID + g_nextSlot;
-    int rc = LoadIntoNewModel(id, dff, txd, slotName.c_str(), basePlayerModel);
+    char slotName[24];
+    snprintf(slotName, sizeof(slotName), "cs_slot%d", pick); // fixed per id: no txd slot leak
+
+    int mc = sl.modelCreated ? 1 : 0, tl = sl.txdLoaded, ts = sl.txdSlot;
+    int rc = LoadIntoModel(id, dff, txd, slotName, basePlayerModel, &mc, &tl, &ts);
+    sl.modelCreated = mc != 0; sl.txdLoaded = tl; sl.txdSlot = ts;
     if (rc != CS_OK) return rc;
 
-    ++g_nextSlot;
-    g_loaded[key] = id;
+    sl.used = true;
+    strcpy(sl.key, key);
+    sl.stamp = ++g_tick;
     return id;
 }
 
-__declspec(dllexport) int CS_SlotsLeft() { return MAX_SLOTS - g_nextSlot; }
+// Free (unused) pool slots. Skins beyond this are still fine: LRU recycling.
+__declspec(dllexport) int CS_SlotsLeft()
+{
+    InitSlots();
+    int c = 0;
+    for (int i = 0; i < MAX_SLOTS; ++i) if (!g_slots[i].used) ++c;
+    return c;
+}
 
 } // extern "C"
 
